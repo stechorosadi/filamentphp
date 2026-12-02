@@ -10,11 +10,20 @@ use App\Models\SiteSetting;
 use App\Models\Tag;
 use App\Models\TeamMember;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Response;
 use Illuminate\View\View;
 
 class HomeController extends Controller
 {
+    /**
+     * Locales whose translations are searched. Keep in sync with the
+     * locales accepted by the SetLocale middleware.
+     *
+     * @var list<string>
+     */
+    private const LOCALES = ['en', 'id'];
+
     public function index(): View
     {
         $orgSetting = SiteSetting::organization();
@@ -43,10 +52,10 @@ class HomeController extends Controller
             ->where('archived', false)
             ->whereNotNull('header_image')
             ->whereNotIn('id', $featuredIds)
-            ->when($search, fn ($q) => $q->where(fn ($q) => $q
-                ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(title, '$.\"$locale\"')) LIKE ?", ["%{$search}%"])
-                ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(excerpt, '$.\"$locale\"')) LIKE ?", ["%{$search}%"])
-            ))
+            ->when($search, fn ($q) => $q->where(function (Builder $q) use ($search): void {
+                $this->searchTranslatable($q, 'title', $search);
+                $this->searchTranslatable($q, 'excerpt', $search);
+            }))
             ->when($categoryId, fn ($q) => $q->where('content_category_id', $categoryId))
             ->when($classificationId, fn ($q) => $q->where('content_classification_id', $classificationId))
             ->latest('article_date')
@@ -86,7 +95,6 @@ class HomeController extends Controller
     private function personalHome(): View
     {
         $personalSetting = SiteSetting::personal();
-        $locale = app()->getLocale();
         $blogSearch = mb_substr(request()->string('blog_q')->trim()->value(), 0, 100);
 
         $member = TeamMember::where('id', $personalSetting->personal_member_id)
@@ -104,10 +112,10 @@ class HomeController extends Controller
             ->where('published', true)
             ->where('archived', false)
             ->with(['category', 'classification'])
-            ->when($blogSearch, fn ($q) => $q->where(fn ($q) => $q
-                ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(title, '$.\"$locale\"')) LIKE ?", ["%{$blogSearch}%"])
-                ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(excerpt, '$.\"$locale\"')) LIKE ?", ["%{$blogSearch}%"])
-            ))
+            ->when($blogSearch, fn ($q) => $q->where(function (Builder $q) use ($blogSearch): void {
+                $this->searchTranslatable($q, 'title', $blogSearch);
+                $this->searchTranslatable($q, 'excerpt', $blogSearch);
+            }))
             ->latest('article_date')
             ->paginate(9)
             ->appends(['blog_q' => $blogSearch]);
@@ -117,35 +125,70 @@ class HomeController extends Controller
 
     public function search(): View
     {
-        $locale = app()->getLocale();
         $query = mb_substr(request()->string('q')->trim()->value(), 0, 100);
 
         $results = Content::with(['user', 'category', 'classification'])
             ->where('published', true)
             ->whereNotNull('header_image')
-            ->when($query, fn ($q) => $q->where(fn ($q) => $q
-                ->whereRaw("JSON_UNQUOTE(JSON_EXTRACT(title, '$.\"$locale\"')) LIKE ?", ["%{$query}%"])
-                ->orWhereRaw("JSON_UNQUOTE(JSON_EXTRACT(excerpt, '$.\"$locale\"')) LIKE ?", ["%{$query}%"])
-                ->orWhereHas('category', fn ($c) => $c->whereRaw(
-                    "JSON_UNQUOTE(JSON_EXTRACT(name, '$.\"$locale\"')) LIKE ?", ["%{$query}%"]
-                ))
-                ->orWhereHas('classification', fn ($c) => $c->whereRaw(
-                    "JSON_UNQUOTE(JSON_EXTRACT(name, '$.\"$locale\"')) LIKE ?", ["%{$query}%"]
-                ))
-                ->orWhereHas('tags', fn ($t) => $t->whereRaw(
-                    "JSON_UNQUOTE(JSON_EXTRACT(name, '$.\"$locale\"')) LIKE ?", ["%{$query}%"]
-                ))
-            ))
+            ->when($query, function (Builder $q) use ($query): void {
+                $q->where(function (Builder $q) use ($query): void {
+                    $this->searchTranslatable($q, 'title', $query);
+                    $this->searchTranslatable($q, 'excerpt', $query);
+                    $q->orWhereHas('category', fn (Builder $c) => $c->where(
+                        fn (Builder $c) => $this->searchTranslatable($c, 'name', $query)
+                    ));
+                    $q->orWhereHas('classification', fn (Builder $c) => $c->where(
+                        fn (Builder $c) => $this->searchTranslatable($c, 'name', $query)
+                    ));
+                    $q->orWhereHas('tags', fn (Builder $t) => $t->where(
+                        fn (Builder $t) => $this->searchTranslatable($t, 'name', $query)
+                    ));
+                });
+
+                // Rank title matches above category/tag-only matches.
+                $this->orderByTitleRelevance($q, $query);
+            })
             ->latest('article_date')
             ->paginate(12);
 
-        $suggestions = ContentCategory::withCount(['contents' => fn ($q) => $q->where('published', true)])
-            ->having('contents_count', '>', 0)
+        $suggestions = ContentCategory::whereHas('contents', fn ($q) => $q->where('published', true))
             ->inRandomOrder()
             ->limit(6)
             ->get();
 
         return view('search', compact('query', 'results', 'suggestions'));
+    }
+
+    /**
+     * OR-match a "contains" term against every locale of a translatable JSON
+     * column, so content is findable regardless of the language the visitor
+     * is currently viewing (translations are often only filled in one locale).
+     */
+    private function searchTranslatable(Builder $query, string $column, string $term): void
+    {
+        $term = '%'.mb_strtolower($term).'%';
+
+        foreach (self::LOCALES as $locale) {
+            $query->orWhereRaw("lower(json_extract({$column}, '$.\"{$locale}\"')) like ?", [$term]);
+        }
+    }
+
+    /**
+     * Order rows so those whose title matches the term (in any locale) come
+     * first, keeping the caller's subsequent ordering (e.g. date) as tiebreak.
+     */
+    private function orderByTitleRelevance(Builder $query, string $term): void
+    {
+        $term = '%'.mb_strtolower($term).'%';
+        $conditions = [];
+        $bindings = [];
+
+        foreach (self::LOCALES as $locale) {
+            $conditions[] = "lower(json_extract(title, '$.\"{$locale}\"')) like ?";
+            $bindings[] = $term;
+        }
+
+        $query->orderByRaw('('.implode(' or ', $conditions).') desc', $bindings);
     }
 
     public function category(string $locale, string $slug): View

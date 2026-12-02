@@ -459,7 +459,7 @@ Throttle: 60 req/min for most routes; 30/min for article show; 10/min for PDFs.
 
 ### `HomeController` — `app/Http/Controllers/HomeController.php`
 
-All methods that serve locale-prefixed routes accept `string $locale` as first parameter (injected from route). Text searches use `JSON_UNQUOTE(JSON_EXTRACT(column, '$."{locale}"'))` MySQL queries against JSON-stored translatable columns.
+All methods that serve locale-prefixed routes accept `string $locale` as first parameter (injected from route). Text searches are locale-agnostic and case-insensitive: the `searchTranslatable()` helper OR-matches `lower(json_extract(column, '$."{locale}"')) like ?` across **every** locale in `HomeController::LOCALES` (not just the active one), so content entered in only one language is still findable regardless of which language the visitor is viewing. `json_extract` + `lower` keep the query portable across MySQL and SQLite.
 
 | Method | Purpose |
 |---|---|
